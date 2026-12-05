@@ -1,0 +1,9 @@
+# PyTorch: install the CUDA build matching the GPU driver first (see README.md), then: pip install -r requirements.txt
+torch
+numpy
+matplotlib
+tifffile
+pandas
+tensorboard
+ipykernel
+pytest

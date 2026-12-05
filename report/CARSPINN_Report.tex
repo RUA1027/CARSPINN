@@ -1,0 +1,473 @@
+% CARS-PINN project report -- compile with XeLaTeX (latexmk -xelatex CARSPINN_Report.tex)
+\documentclass[11pt,a4paper]{article}
+\usepackage[a4paper,left=2.3cm,right=2.3cm,top=2.5cm,bottom=2.4cm,headheight=14pt]{geometry}
+\usepackage{fontspec}
+\usepackage{unicode-math}
+\setmainfont{Times New Roman}
+\setmathfont{TeX Gyre Termes Math}
+\setmonofont{Consolas}[Scale=0.86]
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{booktabs,tabularx,array,multirow}
+\usepackage[table]{xcolor}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{enumitem}
+\usepackage{titlesec}
+\usepackage{fancyhdr}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,calc}
+\usepackage[hidelinks]{hyperref}
+
+\captionsetup{font=small,labelfont=bf,labelsep=period,justification=justified}
+\captionsetup[table]{position=top,skip=4pt}
+\captionsetup[figure]{skip=5pt}
+\titleformat{\section}{\Large\normalfont}{\thesection}{0.7em}{}
+\titleformat{\subsection}{\large\normalfont}{\thesubsection}{0.7em}{}
+\titleformat{\subsubsection}{\normalsize\normalfont\itshape}{\thesubsubsection}{0.7em}{}
+\titlespacing*{\section}{0pt}{12pt}{6pt}
+\titlespacing*{\subsection}{0pt}{9pt}{4pt}
+\titlespacing*{\subsubsection}{0pt}{7pt}{3pt}
+\setlist{itemsep=2pt,topsep=3pt,leftmargin=1.6em}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\pagestyle{fancy}\fancyhf{}
+\fancyhead[R]{\small\itshape CARS-PINN Project Report \textbar\ Shuangyang Wu}
+\fancyfoot[C]{\small\thepage}
+\renewcommand{\headrulewidth}{0pt}
+\definecolor{shade}{gray}{0.92}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\rep}{$^{\dagger}$}
+
+\begin{document}
+
+\begin{center}
+{\LARGE\bfseries CARS-PINN: Physics-Informed 3D Hyperspectral\\[2pt] Raman Reconstruction}\par\vspace{5pt}
+{\large\itshape Amplitude-preserving CARS-to-Raman inversion, from a per-pixel 1D network\\ to a (2+1)D spatial--spectral model trained with measured noise}\par\vspace{8pt}
+\textbf{Shuangyang Wu}\quad Visiting Researcher, Boston University Photonics Center\par
+Advisor: Prof. Ji-Xin Cheng \quad\textbar\quad Project period: July--October 2026\par
+{\small Project record, version 1.0, 24 October 2026}
+\end{center}
+\vspace{-4pt}
+\noindent\rule{\linewidth}{0.4pt}\par\vspace{-2pt}
+\noindent\textbf{Summary.} Coherent anti-Stokes Raman scattering (CARS) microscopy records a hyperspectral cube in which a weak resonant Raman signal rides on a strong non-resonant background (NRB). The standard per-pixel linear retrieval, a Kramers--Kronig transform followed by phase-error correction (KK+PEC), recovers spectral shape but discards absolute amplitude and treats every pixel on its own. I started from the published 1D network RamPINN and found that, run as released on our lab data, it could not give amplitudes that are comparable between pixels: inputs are min--max normalised, the output heads are sigmoids, and the training noise is white. I rebuilt the pipeline around physical units: a forward model with explicit resonance strength $\varepsilon$ and intensity scale $s$, a wrapper that makes the predicted amplitude scale exactly as $\sqrt{k}$ when the input is multiplied by $k$, a ratio-form KK loss, and noise drawn from a bank of \textbf{37{,}512} measured background spectra. I then lifted the network to a \textbf{(2+1)D U-Net} (4.3\,M parameters) for $400\times400\times200$ cubes, trained it with spatially correlated noise windows cut from the real cube, and ran it with tiled inference. On synthetic test spectra the 1D physical model reached an $\varepsilon$-linearity $R^2$ of \textbf{0.557} against a ground-truth ceiling of 0.616. On the measured cell cube the first 3D checkpoint lowered pixel noise to about \textbf{0.23$\times$} (cells) and \textbf{0.09$\times$} (background) of KK+PEC, but it also blurred the image, and at matched spatial resolution the linear baseline still had the higher contrast-to-noise ratio. That comparison, and how to make it fair, became the main subject of the later work.
+\par\vspace{-2pt}\noindent\rule{\linewidth}{0.4pt}
+
+\section{Introduction}
+
+\subsection{The measurement problem}
+In CARS~\cite{cheng2004} the detected intensity at Raman shift $\omega$ is the squared modulus of a sum of two fields: a resonant part $\chi_\mathrm{R}(\omega)$ that carries the chemical information, and a non-resonant part that is real, broad and usually much larger. Because the two interfere, the Raman lines appear as dispersive, asymmetric features on top of a smooth envelope instead of as clean peaks. Under hyperspectral imaging, every pixel of a $400\times400$ field gives one such spectrum, so the data form an $(x, y, \omega)$ cube.
+
+Two things matter if the cube is to be used quantitatively. The recovered Raman amplitude must be in a common unit across pixels, otherwise one cannot compare the amount of a compound in two cells. And the retrieval should exploit the fact that neighbouring pixels are correlated in space, which a per-pixel method ignores. The lab's cell cube is a hard case. In its KK+PEC retrieval the main band peaks at about 0.01 in units of the NRB (Figure~\ref{fig:data}c), so the resonant signal is of the order of one percent of the background, and the noise is not white (Section~\ref{sec:noise}). This is the setting the project targets.
+
+\subsection{Starting point and questions}
+RamPINN~\cite{rampinn} trains a 1D U-Net on synthetic CARS spectra to output the Raman spectrum and the NRB, with a Kramers--Kronig consistency term in the loss, in the spirit of physics-informed networks~\cite{raissi2019}. It works on its own synthetic benchmark. My questions were narrower and more practical:
+\begin{enumerate}[label=\textbf{Q\arabic*.}]
+\item Can a RamPINN-style network return Raman amplitudes in physical units that stay comparable across the pixels of a real cube?
+\item Does it help to give the network spatial context, i.e.\ to go from one spectrum to a spatial--spectral patch?
+\item How should the result be judged on a real cube that has no ground truth, without fooling ourselves?
+\end{enumerate}
+Q3 was not on my list at the start. It became the main question once the first 3D outputs looked better than they were.
+
+\subsection{Notation}
+$I$ or $x$ is the measured CARS intensity of one spectrum (200 channels); $E$ the NRB field envelope; $\tilde\chi$ a normalised complex Lorentzian mixture ($\max|\tilde\chi| = 1$); $\varepsilon$ the resonance strength (a concentration proxy); $s$ a per-spectrum intensity scale; $K=2$ a fixed gain; $r$ the Raman amplitude label and $A$ the NRB amplitude; hats denote network outputs; $m$ the per-pixel spectral mean of the input; $\mathcal{H}$ the Hilbert transform. Channel indices are used instead of wavenumbers because the cell cube carries no wavenumber calibration.
+
+\section{Background}
+
+\subsection{Signal model}
+For one pixel the project uses
+\begin{equation}
+I(\omega) \;=\; \tfrac{1}{2}\, s K \,\bigl|E(\omega) + \varepsilon\,\tilde\chi(\omega)\bigr|^2 + n(\omega),
+\label{eq:model}
+\end{equation}
+with labels
+\begin{equation}
+r = \sqrt{2sK}\;\varepsilon\,\mathrm{Im}\,\tilde\chi, \qquad A = \sqrt{sK/2}\;E .
+\label{eq:labels}
+\end{equation}
+The label $r$ carries $\varepsilon$ and $\sqrt{s}$ explicitly. This is the main change from the released RamPINN generator, whose target is a randomly scaled $\mathrm{Im}\,\tilde\chi$ that is later min--max normalised, so concentration is not recoverable from it by design.
+
+\subsection{Linear retrieval: KK+PEC}
+The baseline throughout is a Camp-style retrieval~\cite{liu2009kk,camp2016}. With a reference NRB spectrum $I_\mathrm{ref}$,
+\begin{equation}
+\varphi = \mathcal{H}_\mathrm{pad}\!\left[\tfrac12 \ln (I/I_\mathrm{ref})\right],\qquad
+\mathrm{Im}\,\hat\chi = \sqrt{I/I_\mathrm{ref}}\;\sin\!\bigl(\varphi - b(\varphi)\bigr),
+\label{eq:kkpec}
+\end{equation}
+where $b$ is an asymmetric polynomial baseline (degree 4) that removes the phase error. It is linear, fast and well understood, and it is the honest reference: anything the network claims must be measured against it on the same cube, the same band and the same masks. I implemented it per pixel in \code{score\_real\_cube.py}; Figure~\ref{fig:data}b shows its band map on the lab cube.
+
+\subsection{RamPINN as released}
+The official model is a 1D U-Net~\cite{ronneberger2015} with four Conv1d(k=5)--BatchNorm~\cite{ioffe2015}--ReLU stages (64 to 512 channels), average pooling, a self-attention bottleneck and two decoders, one for the Raman spectrum and one for the NRB (7{,}757{,}442 trainable parameters). Spectra are min--max scaled before training and the heads end in sigmoids. The KK term compares $\mathcal{H}[x - \hat b]$ with the Raman output, where $\hat b$ is the NRB branch output.
+
+\section{Research trajectory}
+\label{sec:trajectory}
+The project did not follow a plan written in advance. Each stage answered one question and exposed the next one. Table~\ref{tab:stages} lists the stages; dates come from file records and are approximate.
+
+\begin{table}[!ht]
+\centering\small
+\caption{How the work progressed. Each row records the question, what I observed, and the decision it led to.}
+\label{tab:stages}
+\begin{tabularx}{\linewidth}{@{}p{1.55cm}p{3.2cm}X X@{}}
+\toprule
+Stage & Question & Observation & Decision \\
+\midrule
+S0\newline Jul--Aug & Does RamPINN work on a controlled synthetic grid? & On a grid of fixed $\varepsilon$ and noise levels the supervised model found the strong peaks but missed broad ones; the KK-only (``unsupervised'') model collapsed to almost flat output, yet still scored 22\,dB PSNR because most of the target is zero. & Stop using PSNR on min--max spectra as the main metric; add amplitude and linearity metrics. \\
+S1\newline 2 Sep & What happens on real lab spectra? & With the official checkpoints on one DMSO and one cell spectrum, the 130/200-point spectra had to be stretched to 1000 points and min--max scaled. The supervised NRB output was a flat line; the outputs of the two checkpoints disagreed. & The released model cannot be used as is. Re-derive the data, the targets and the output units. \\
+S2\newline mid-Sep & Can amplitudes be made physical? & Min--max scaling removes concentration; BatchNorm statistics can also absorb an overall scale. & Physical generator (Eqs.~\ref{eq:model}--\ref{eq:labels}), softplus heads in physical units, scale-equivariant wrapper, ratio-form KK loss with padding. \\
+S3\newline 17 Sep & Is the synthetic noise realistic? & Residuals in the cube background are strongly correlated along the spectrum (lag-1 autocorrelation 0.70) and in space. & Empirical noise bank from 37{,}512 background pixels, redrawn at every training step. \\
+S4\newline 18 Sep & Does spatial context help? & First (2+1)D outputs had far lower pixel noise than KK+PEC. & Keep spatial noise correlation in training (contiguous residual windows), add tiled inference and a scoring protocol. \\
+S5\newline to 8 Oct & Is lower noise actually better? & The 3D maps were smoother; a KK+PEC map blurred to the same resolution had higher CNR. & Report the trade-off rather than the noise ratio alone; hand over code, tests and documentation. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{S0: reproducing RamPINN on a controlled grid}
+Before changing anything I wanted to see where the released method breaks. I generated a grid of synthetic datasets with fixed resonance strength $\varepsilon\in\{0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 0.8\}$ and additive noise $\sigma\in\{0, 0.001, 0.002, 0.005\}$, trained the official model on them, and ran CRIKit's KK+PEC with ALS and arPLS baselines on the same spectra. Figure~\ref{fig:stage0} shows one cell of that grid for each method. KK+PEC places the strong peaks correctly but returns them in arbitrary units (0.025 instead of 1.0) with a rising ripple at the high-frequency end. The supervised network tracks the sharp line at channel 220 but misses most of the broad band near channel 580 and adds a spurious edge peak. The KK-only model returns an almost flat line. Its PSNR is still 22.5\,dB, because a near-zero prediction of a mostly-zero target is ``close'' in squared error. That number told me the metric was the first thing to fix.
+
+\begin{figure}[!ht]
+\centering
+\begin{subfigure}{0.49\linewidth}\includegraphics[width=\linewidth]{figures/stage1_crikit_eps005_n0002.png}\caption{CRIKit KK+PEC, $\varepsilon=0.05$, $\sigma=0.002$}\end{subfigure}\hfill
+\begin{subfigure}{0.43\linewidth}\includegraphics[width=\linewidth]{figures/stage1_minmax_eps001_n0002.png}\caption{official RamPINN, $\varepsilon=0.01$, $\sigma=0.002$}\end{subfigure}
+\caption{Stage S0 on the legacy synthetic grid (spectra of 1000 points, min--max targets). (a) The linear retrieval finds the peaks but not their scale. (b) Top: CARS input; middle: supervised model; bottom: KK-only model, which outputs a nearly flat line yet scores 22.5\,dB PSNR.}
+\label{fig:stage0}
+\end{figure}
+
+\subsection{S1: the released model on real spectra}
+Next I ran the two released checkpoints on one reproducibly sampled pixel from a 0.1\,\% DMSO-d$_6$ map (130 points, 1904--2390\,cm$^{-1}$) and one pixel from the cell cube (200 points, no wavenumber axis). The model expects 1000 points, so both spectra were linearly interpolated and min--max scaled. Figure~\ref{fig:stage1} shows the four outputs. On DMSO the supervised model produced a peaked ``Raman-like'' curve and a perfectly flat ``NRB-like'' curve at 0.48; on the cell pixel its Raman output was almost flat. The checkpoint labelled unsupervised returned a smooth, envelope-like NRB curve and a small, featureless Raman curve. With no ground truth for these pixels none of the curves could be called right, but two problems were clear. Interpolating to 1000 points makes every line five (cells) to eight (DMSO) times wider in channel units: the main cell band, 19 channels wide at 200 points, becomes about 95 channels wide, while the released generator draws linewidths of roughly 2--16 channels. Real data were far outside the training distribution. And after min--max scaling nothing in the output can carry concentration.
+
+\begin{figure}[!ht]
+\centering
+\includegraphics[width=0.78\linewidth]{figures/stage1_official_realdata.png}
+\caption{Stage S1: released RamPINN checkpoints on one DMSO pixel (top) and one cell pixel (bottom), supervised (left) and the checkpoint labelled unsupervised (right). Inputs were interpolated to 1000 points and min--max scaled. No ground truth exists for these pixels; the figure documents behaviour, not accuracy.}
+\label{fig:stage1}
+\end{figure}
+
+\subsection{S2: rebuilding around physical units}
+I changed the generator, the targets, the output heads and the KK term, and kept the official backbone file unchanged so that any difference could be traced to my modules. Section~\ref{sec:method} gives the details. The guiding rule was that a quantity should never pass through an operation that throws away its scale unless that scale is restored exactly afterwards. Min--max scaling breaks this rule outright. BatchNorm breaks it more quietly, since batch statistics can normalise away an overall factor. Instead of removing BatchNorm, which would have changed the published architecture and its training behaviour, I divided each input spectrum by its mean $m$ and multiplied both outputs by $\sqrt{m}$. The backbone then only ever sees spectra with unit mean, and the scaling law holds by construction.
+
+There were two intermediate versions. Version~1 used $\varepsilon\in[0.004, 0.03]$ with a few fixed noise levels baked into the datasets; version~2 widened the range to $[0.002, 0.03]$, limited spectra to 1--6 peaks, stored only clean spectra and drew fresh coloured noise at every training step, and added the equivariant wrapper. Training sets grew from 4000 to 10{,}000 spectra by nested extension, so that the base spectra and the test set stayed fixed.
+
+\subsection{S3: measuring the noise instead of guessing it}
+\label{sec:noise}
+Parametric noise was the weakest assumption left. I extracted residuals from the background of the measured cube: each spectrum was divided by its mean $m$, a spatial Gaussian ($\sigma = 6$\,px) was subtracted, and the result was multiplied back by $m$. This removes the slowly varying NRB and keeps the fast fluctuations in the same units as the network input. The resulting bank has 26{,}178 training and 11{,}334 test spectra from separate 32-px tiles, with an r.m.s.\ of $2.1\times10^{-3}$ per channel. Its spectral autocorrelation is 0.70 at lag~1, 0.45 at lag~3 and still 0.19 at lag~10 (Figure~\ref{fig:data}d), so the noise is far from white. A network trained on white noise learns that smoothing along the spectrum is free; on real data that is not true.
+
+\subsection{S4--S5: spatial context, and how to judge it}
+The (2+1)D network was built so that the data, physics and loss stay identical to 1D and only the architecture changes. That made the first comparison clean. It also raised a problem I had not planned for: residuals are correlated in space as well (lag-1 correlation 0.67 along $x$ and 0.48 along $y$ per channel; Table~\ref{tab:noise}). If the training noise is spatially white, a spatial network learns that averaging neighbours removes noise, which again is false on real data. I therefore sampled contiguous residual windows instead of independent rows. The first 3D output on the cell cube looked much cleaner than KK+PEC, and the scoring code reported pixel noise around a quarter of the baseline. Looking at bright spots, though, the 3D map was visibly wider. Section~\ref{sec:tradeoff} explains why the honest conclusion is a trade-off rather than an improvement.
+
+\section{Methods}
+\label{sec:method}
+Figure~\ref{fig:overview} summarises the pipeline. Training uses only synthetic spectra with measured noise; the real cube enters twice, once as the source of noise and once as the data to be reconstructed.
+
+\begin{figure}[!ht]
+\centering
+\begin{tikzpicture}[font=\small, >=Stealth,
+  box/.style={draw, rounded corners=2pt, align=center, minimum height=1.05cm, text width=2.55cm, inner sep=3pt},
+  real/.style={box, fill=orange!10}, syn/.style={box, fill=blue!7}, net/.style={box, fill=green!9}]
+\node[syn] (gen) {Physical generator\\ $I=\tfrac12 sK|E+\varepsilon\tilde\chi|^2$};
+\node[real, below=0.75cm of gen] (cube) {Measured cube\\ $200\times400\times400$};
+\node[real, right=0.55cm of cube] (noise) {Background residuals\\ bank rows / windows};
+\node[syn, right=0.55cm of gen] (add) {Noisy input $x$\\ labels $r$, $A$, $\varepsilon$};
+\node[net, right=0.55cm of add] (model) {RamPINN (1D) or\\ RamPINN3D\\ $\hat r=\sqrt{m}\,f(x/m)$};
+\node[syn, right=0.55cm of model] (loss) {MSE + ratio KK\\ + NRB smoothness};
+\node[net, below=0.75cm of model] (tile) {Tiled inference\\ $64\times64$ tiles\\ 12-px margins};
+\node[real, right=0.55cm of tile] (score) {GT-free scoring\\ vs KK+PEC};
+\draw[->] (gen) -- (add); \draw[->] (add) -- (model); \draw[->] (model) -- (loss);
+\draw[->] (cube) -- (noise); \draw[->] (noise.north) -- ++(0,0.25) -| (add.south);
+\draw[->] (cube.south) -- ++(0,-0.3) -| ($(tile.south)+(-0.6,0)$);
+\draw[->] (model) -- node[right,font=\scriptsize]{weights} (tile); \draw[->] (tile) -- (score);
+\end{tikzpicture}
+\caption{Pipeline. Blue: synthetic side; orange: measured data; green: the network and its use. The measured cube supplies noise for training and is the input at inference.}
+\label{fig:overview}
+\end{figure}
+
+\subsection{Synthetic data}
+\textbf{1D spectra.} Each spectrum has 200 channels and 1--6 Lorentzian lines with FWHM drawn log-uniformly in 6--30 channels and centres in $[-0.1, 1.1]$ of the window, so lines may be cut by the edge. Peak heights are drawn directly, so broad lines are not suppressed by the width prior. The NRB envelope $E\in[0.25,1]$ comes from one of four families: polynomial, broad Gaussian mixture, low-frequency sinusoid and smoothed random knots. Per spectrum, $\varepsilon\sim\mathrm{logU}(0.002, 0.03)$ and $s\sim\mathrm{U}(0.85, 1.25)$. The generator stores the clean spectrum and all labels ($r$, $A$, $\varepsilon$, $s$, number of peaks); noise is added only when a sample is drawn. The active dataset has 10{,}000 training and 1000 test spectra (Figure~\ref{fig:synth}).
+
+\textbf{3D patches.} A $32\times32$ patch holds one to three materials in smooth random regions with soft boundaries of 1--2\,px. Concentration and brightness vary smoothly in space, and the patch shares a single NRB envelope. Inside each pixel the physics is exactly Eq.~\eqref{eq:model}, using the same functions as in 1D, and the marginals of $\varepsilon$ and $s$ match the 1D ranges. Patches are regenerated from seeds, so no 3D dataset needs to be stored.
+
+\begin{figure}[!ht]
+\centering
+\includegraphics[width=0.92\linewidth]{figures/stage2_synthetic_preview.png}
+\caption{Four test spectra of the active 1D dataset (top) and their Raman labels $r=\sqrt{2sK}\,\varepsilon\,\mathrm{Im}\tilde\chi$ (bottom). In these examples the label peaks at 2--4\,\% of the CARS intensity. Output of the archived Colab training notebook.}
+\label{fig:synth}
+\end{figure}
+
+\subsection{Measured noise: bank and field}
+The bank (Section~\ref{sec:noise}) assigns each 32-px tile of the background to one of four classes, $c=(\lfloor t_y/32\rfloor + 2\lfloor t_x/32\rfloor) \bmod 4$. Classes 0 and 1 feed the training bank, class 2 the test bank, and class 3 is never used for noise and is kept for scoring. A per-channel offset is removed and outliers above five times the median r.m.s.\ are dropped (none were). During 1D training each sample takes a random bank row times $\mathrm{U}(0.5, 1.5)$.
+
+For 3D the residual field is split into 96-px blocks with an 8-px guard band; the closest training and test pixels are 17\,px apart. Training samples contiguous $32\times32$ windows (1836 training, 3508 test and 3505 scoring positions) with mirror flips. I did not use 90° rotations because the $x$ and $y$ correlations differ. All pixels used for noise in either 1D or 3D (46{,}456 in total) are excluded later when the cube is scored, which leaves 34{,}702 background pixels for evaluation.
+
+\begin{table}[!ht]
+\centering\small
+\caption{Lag-1 autocorrelation of the background residuals in \code{cells.tif} and in the two training noise modes.}
+\label{tab:noise}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Residual & along $x$ & along $y$ \\
+\midrule
+Measured, per channel & $+0.67$ & $+0.48$ \\
+Measured, band map (ch 77--97) & $+0.81$ & $+0.82$ \\
+Independent bank rows per pixel (\code{rows}) & $-0.00$ & $+0.01$ \\
+Contiguous windows (\code{field}, default) & $+0.65$ & $+0.43$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[!ht]
+\centering
+\includegraphics[width=\linewidth]{figures/data_overview.png}
+\caption{The measured cube. (a) Channel mean of the raw CARS cube; orange outlines mark the background tiles used for the noise bank. (b) Band map (ch 77--97) from the per-pixel KK+PEC reference of Eq.~\eqref{eq:kkpec}. (c) Mean KK+PEC spectra inside the cell and background masks; the grey band is the band used for scoring. A second band near ch 180--190 is also visible. (d) Spectral autocorrelation of the training bank. Panels (b, c) were regenerated for this report with the project's \code{score\_real\_cube.py} and \code{nrb\_ref.npy}; no network is involved.}
+\label{fig:data}
+\end{figure}
+
+\subsection{Network}
+\textbf{Physical heads.} The Raman head is $0.02\cdot\mathrm{softplus}(\cdot)$ and the NRB head $\mathrm{softplus}(\cdot) + 0.001$. Both outputs are non-negative and unbounded, and the NRB head now outputs the field amplitude $A$, not the subtraction branch of the original. Units and floors are stored as buffers in the checkpoint, so a physical model cannot be confused with a min--max one when weights are reloaded.
+
+\textbf{Scale equivariance.} Let $f$ be the BatchNorm U-Net and $m=\max(\mathrm{mean}(x), 10^{-6})$. The model returns
+\begin{equation}
+\hat r(x) = \sqrt{m}\; f_r(x/m), \qquad \hat A(x) = \sqrt{m}\; f_A(x/m).
+\label{eq:equiv}
+\end{equation}
+For any $k>0$ (with the floor inactive), $x/m$ is unchanged under $x\to kx$, so $\hat r(kx) = \sqrt{k}\,\hat r(x)$. The square root matches Eq.~\eqref{eq:labels}, where the intensity scale enters the labels as $\sqrt{s}$. The property holds whatever the BatchNorm statistics are. Numerically, with random weights in float32, the deviation from the $\sqrt{k}$ law is below $5\times10^{-7}$ for both the 1D and the 3D model; the same 1D backbone without the wrapper misses it by 32--85\,\%. It guarantees the right response to a global change of intensity; it does not by itself make concentration estimates correct.
+
+\textbf{(2+1)D lifting.} Every Conv1d(k=5) block of the official U-Net becomes a spectral convolution $(5\times1\times1)$ followed by a spatial one $(1\times3\times3)$, each with BatchNorm and ReLU (Figure~\ref{fig:block}). Pooling and self-attention act only along the spectrum, so the spatial resolution is never reduced and space enters only through the $3\times3$ convolutions. With ten of them in series the receptive radius is 10\,px. I used base width 32 (32/64/128/256 channels), which gives 4{,}298{,}946 parameters, about half of the 1D model. The factorised design follows the idea of separating spatial and temporal convolutions in video networks~\cite{tran2018}; here the spectrum plays the role of time.
+
+\begin{figure}[!ht]
+\centering
+\begin{tikzpicture}[font=\small, >=Stealth,
+  b/.style={draw, rounded corners=2pt, align=center, minimum height=0.85cm, inner sep=3pt, fill=green!9},
+  o/.style={draw, circle, inner sep=1pt, minimum size=0.55cm, fill=white}]
+\node (x) {$x$};
+\node[o, right=0.45cm of x] (div) {$\div m$};
+\node[b, right=0.45cm of div, text width=2.6cm] (f) {BatchNorm U-Net $f$\\ (official backbone)};
+\node[o, right=0.45cm of f] (mul) {$\times\!\sqrt{m}$};
+\node[right=0.45cm of mul, align=left] (out) {$\hat r,\ \hat A$};
+\draw[->] (x) -- (div); \draw[->] (div) -- (f); \draw[->] (f) -- (mul); \draw[->] (mul) -- (out);
+\draw[->] (x.north) -- ++(0,1.0) -| node[pos=0.25,above,font=\scriptsize]{$m=\mathrm{mean}(x)$} (mul.north);
+\node[below=0.2cm of f, font=\small\itshape] {(a) scale-equivariant wrapper};
+\begin{scope}[yshift=-2.6cm]
+\node (in) {$(C,S,H,W)$};
+\node[b, right=0.4cm of in, text width=2.2cm] (s) {spectral conv\\ $5\times1\times1$, BN, ReLU};
+\node[b, right=0.4cm of s, text width=2.2cm] (p) {spatial conv\\ $1\times3\times3$, BN, ReLU};
+\node[right=0.4cm of p] (o2) {$(C',S,H,W)$};
+\draw[->] (in) -- (s); \draw[->] (s) -- (p); \draw[->] (p) -- (o2);
+\node[below=0.25cm of p, xshift=-1.3cm, font=\small\itshape] {(b) one (2+1)D block; pooling and attention act along $S$ only};
+\end{scope}
+\end{tikzpicture}
+\caption{(a) The wrapper of Eq.~\eqref{eq:equiv}: the backbone sees unit-mean spectra and $\sqrt{m}$ restores the scale. (b) The factorised block that replaces each Conv1d of the 1D network.}
+\label{fig:block}
+\end{figure}
+
+\subsection{Loss}
+The loss has three terms:
+\begin{equation}
+\mathcal{L} = \lambda_\mathrm{mse}\,\lVert \hat r - r\rVert^2
++ \lambda_\mathrm{kk}\,\bigl\lVert \mathcal{H}_\mathrm{pad}[x/\hat A - \hat A] - \hat r \bigr\rVert^2_{w}
++ \lambda_\mathrm{nrb}\bigl(\lVert \Delta \hat A\rVert^2 + \lVert \Delta^2 \hat A\rVert^2\bigr),
+\label{eq:loss}
+\end{equation}
+with $\lambda = (10, 1, 10)$. The KK residual is weighted by the detached power of its target, so it stays relative. In the ``unsupervised'' mode $\lambda_\mathrm{mse}$ is set to zero and only the physics terms remain. The archive contains 1D checkpoints trained this way, but no evaluation of them was recorded, so every result below comes from supervised training.
+
+The ratio form comes from Eq.~\eqref{eq:model}. Without noise and with the true $A$,
+\begin{equation}
+\frac{I}{A} - A \;=\; \sqrt{2sK}\,\varepsilon\,\mathrm{Re}\,\tilde\chi \;+\; \sqrt{sK/2}\;\frac{\varepsilon^2|\tilde\chi|^2}{E}.
+\end{equation}
+The first term is exactly the Hilbert partner of the label $r$; the second is of order $\varepsilon^2$ and negligible in the weak-resonance regime. The scale $s$ appears in both the target and $r$ with the same power, so the constraint is consistent with the physical units. The original subtraction form $\mathcal{H}[x - \hat b]$ has no such property. A finite window makes the Hilbert transform ring at the edges, which matters for the broad lines in the generator, so the signal is extended to four times its length with a taper before transforming.
+
+\subsection{Training}
+Table~\ref{tab:train} lists the configurations that produced the results in Section~\ref{sec:results}. Both models were trained on Google Colab GPUs.
+
+\begin{table}[!ht]
+\centering\small
+\caption{Training configurations.}
+\label{tab:train}
+\begin{tabularx}{\linewidth}{@{}lXX@{}}
+\toprule
+ & 1D (\code{RamPINNPhysical}) & (2+1)D (\code{RamPINN3D}) \\
+\midrule
+Data & 10{,}000 train / 1000 test spectra, 200 ch & 2000 train / 100 test patches, $32\times32\times200$ \\
+Noise & bank row $\times\,\mathrm{U}(0.5,1.5)$, fresh per draw; or parametric coloured noise $\sigma\sim\mathrm{U}(0, 0.002)$ & contiguous residual windows $\times\,\mathrm{U}(0.5,1.5)$; test windows fixed \\
+Optimisation & 400 epochs, batch 64, lr $3\times10^{-4}$ & 60 epochs (15{,}000 steps), batch 8, lr $3\times10^{-4}$, bf16 \\
+Loss weights & $\lambda=(10,1,10)$, KK padding $\times4$ (taper) & same \\
+Parameters & 7{,}757{,}442 & 4{,}298{,}946 \\
+Hardware & Colab GPU & Colab L4, peak memory $\approx$9.5\,GB \\
+Model selection & lowest test MSE (every 20 epochs) & lowest test MSE (every 3 epochs) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Inference and scoring without ground truth}
+\textbf{Tiled inference.} The cube is processed in $64\times64$ tiles with 12-px margins. Since the margin exceeds the 10-px receptive radius and BatchNorm is affine at evaluation time, the stitched output equals a whole-image pass; a unit test checks this. Outputs are written as ImageJ hyperstacks with the weights, source and tiling recorded in the metadata.
+
+\textbf{Scoring.} The KK+PEC reference of Eq.~\eqref{eq:kkpec} defines the band (peak channel 87, FWHM 19, band ch 77--97) and, after smoothing and Otsu thresholding, the cell and background masks. Any reconstruction is then scored on the same band and masks (Table~\ref{tab:metrics}). The reference is not ground truth; it shows what a per-pixel linear method achieves on the same data. For amplitude, a synthetic ``ladder'' with known truth puts one band of known $\varepsilon\in\{0.005, 0.01, 0.02, 0.03\}$ on the real NRB reference shape and adds measured noise windows, and the recovered band mean is divided by the truth.
+
+\begin{table}[!ht]
+\centering\small
+\caption{Ground-truth-free metrics in \code{score\_real\_cube.py}, computed on the band-averaged map with a 6-px border removed.}
+\label{tab:metrics}
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\toprule
+Metric & Meaning \\
+\midrule
+\code{cnr\_px} & (cell mean $-$ background mean) / per-pixel noise (robust 4-neighbour high-pass) \\
+\code{corr\_ref\_s2} & Pearson correlation with the reference after Gaussian smoothing ($\sigma=2$) \\
+\code{neff\_band\_bg} & effective number of independent noise channels in the band, background \\
+\code{stripe\_ratio} & row-mean vs column-mean spread of the high-passed map ($>1$: horizontal stripes) \\
+\code{bg\_spur\_ratio} & largest off-band background value / in-band cell mean (spurious bands) \\
+\code{amp\_slope}, \code{\_r2} & pixel-wise linear fit of the method map against the reference ($\sigma=3$) \\
+\code{psd\_fc} & spatial frequency where the power spectrum falls to twice the noise floor \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Results}
+\label{sec:results}
+
+\subsection{1D physical model on synthetic test spectra}
+Figure~\ref{fig:1d} shows the parametric-noise model at its best checkpoint. Test MSE fell quickly and reached its minimum near epoch 80 ($1.25\times10^{-5}$); after that the training loss kept falling while test MSE crept upward, so longer training only overfitted. On the 1000 test spectra the Pearson correlation between $\hat r$ and $r$ was 0.689. The integrated Raman amplitude followed the truth with slope 0.745 ($R^2=0.725$), and its linearity in $\varepsilon$ reached $R^2=0.557$. The ceiling for that last number is 0.616, the value obtained from the true labels, since $s$ and the line shapes also spread the integrals. So the model recovers most of the concentration information that is there, and it underestimates large amplitudes (slope below one).
+
+\begin{figure}[!ht]
+\centering
+\begin{subfigure}{0.8\linewidth}\centering\includegraphics[width=\linewidth]{figures/stage2_param_ladder.png}\caption{concentration ladder and amplitude fidelity}\end{subfigure}\\[4pt]
+\begin{subfigure}{0.8\linewidth}\centering\includegraphics[width=\linewidth]{figures/stage2_param_curves.png}\caption{test MSE, amplitude error and Pearson}\end{subfigure}
+\caption{1D physical model with parametric coloured noise, best checkpoint (epoch 80), 1000 test spectra. (a) Left: integrated Raman amplitude against $\varepsilon$ for the labels (blue, $R^2=0.616$) and the predictions (orange, $R^2=0.557$). Right: predicted against true integral, slope 0.745. (b) Training curves; the minimum of test MSE is at epoch 80.}
+\label{fig:1d}
+\end{figure}
+
+With noise drawn from the measured bank the task is harder, and the archived log shows a similar pattern (Figure~\ref{fig:nbank}). The best test MSE ($1.96\times10^{-5}$), Pearson (0.504) and $\varepsilon$-$R^2$ (0.525) were all reached at epoch 80. By epoch 320, when the run was stopped, Pearson had dropped to 0.450 and $\varepsilon$-$R^2$ to 0.431. The examples show what the numbers mean: sharp lines are found at the right place and roughly the right height, broad weak lines are underestimated, and small spurious bumps appear where the correlated noise looks like a line. The two models were tested with different noise and are not directly comparable.
+
+\begin{figure}[!ht]
+\centering
+\includegraphics[width=0.86\linewidth]{figures/stage2_nbank_epoch80.png}
+\caption{1D physical model trained with the measured noise bank, epoch 80: CARS input (left), Raman prediction against label (middle; shaded area is the error), predicted NRB amplitude (right). Archived output of the Colab training notebook.}
+\label{fig:nbank}
+\end{figure}
+
+\subsection{Results on the measured cube}
+\label{sec:cube}
+Table~\ref{tab:cube} collects what the project recorded on \code{cells.tif}. These numbers come from the project documentation written at handoff; the scoring outputs and the 3D checkpoint were not archived with the code, so I could not re-run them for this report. The table therefore marks them as project-reported.
+
+\begin{table}[!ht]
+\centering\small
+\caption{Results on the measured $200\times400\times400$ cube. $^\dagger$Project-reported at handoff (8 Oct 2026); scoring artefacts and the 3D checkpoint are not in the archive.}
+\label{tab:cube}
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\toprule
+Quantity & Value \\
+\midrule
+1D noise-bank model, ladder (band mean / truth) & 0.57, 0.93, 1.12, 1.05 for $\varepsilon$ = 0.005, 0.01, 0.02, 0.03\rep \\
+1D noise-bank model, pixel noise inside cells & $\approx 2.2\times$ KK+PEC\rep \\
+3D first checkpoint, pixel noise & $0.23\times$ (cells), $0.09\times$ (background) of KK+PEC\rep \\
+3D first checkpoint, spurious band near ch 135 & present in the 1D output, absent in 3D\rep \\
+3D first checkpoint, bright-spot half-radius & 3.9\,px, against 2.1\,px for KK+PEC\rep \\
+3D later checkpoint, matched resolution & KK+PEC blurred to the same resolution has higher CNR\rep \\
+Band near ch 170--190 & present in KK+PEC (Fig.~\ref{fig:data}c), missing in both networks\rep \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Read together, the rows describe one situation. The per-pixel 1D model is noisier than the linear baseline inside cells, and it underestimates weak bands (0.57 of the truth at $\varepsilon=0.005$) while it is close to calibrated at higher $\varepsilon$. Adding spatial context reduces the noise sharply and removes one spurious band, but the reduction is bought with resolution. Once the baseline is blurred to the same resolution, it wins.
+
+\subsection{Verification}
+Table~\ref{tab:verify} lists checks that do not depend on trained weights. I re-ran all of them for this report on a Windows CPU on 24 October 2026.
+
+\begin{table}[!ht]
+\centering\small
+\caption{Verification of the code and data (re-run for this report).}
+\label{tab:verify}
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\toprule
+Check & Result \\
+\midrule
+Test suites (1D \code{tests/}, 3D \code{rampinn3d/tests/}) & 95 passed, 3 skipped (legacy datasets absent), 112\,s \\
+Parameter counts & 1D: 7{,}757{,}442; 3D: 4{,}298{,}946 \\
+BatchNorm layers kept & 1D: 14; 3D: 28 \\
+Scale equivariance, random weights & deviation $\le 5\times10^{-7}$ (1D and 3D); 32--85\,\% for the 1D backbone without wrapper \\
+Tiled vs whole-image inference & identical (unit test) \\
+3D per-pixel physics vs 1D formulas & bit-for-bit up to $6\times10^{-8}$ (unit test) \\
+3D loss vs flattened 1D loss & identical (unit test) \\
+Noise bank & 26{,}178 / 11{,}334 rows, r.m.s.\ $2.13\times10^{-3}$ / $2.08\times10^{-3}$; spectral lag-1 0.70 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Analysis and discussion}
+
+\subsection{Why quantitation failed in the released pipeline}
+Three separate operations each removed the concentration information, and fixing one of them would not have been enough. Min--max scaling of inputs and targets removes it explicitly. Sigmoid heads bound the output, so even a correct scale cannot be represented. BatchNorm can absorb a global factor through its batch statistics. The released generator also ties the target to a random multiplier that the loader then normalises away. The wrapper in Eq.~\eqref{eq:equiv} deals with the scale problem without touching the backbone, and it is easy to test. I prefer this to removing BatchNorm: it keeps the published architecture, so differences in results can be attributed to the data and objective rather than to a changed network.
+
+\subsection{The noise model was part of the physics}
+The spectral and spatial correlations in Table~\ref{tab:noise} and Figure~\ref{fig:data}d changed the problem. A network trained on white noise is rewarded for smoothing; on the real cube smoothing does not remove correlated noise, it only blurs the signal. Drawing noise from the real background made the synthetic task harder (Pearson 0.50 instead of 0.69 on the respective test sets) but closer to the data the model is meant for. One caution is that the residuals depend on the spatial filter used to remove the NRB ($\sigma = 6$\,px); some slow structure may remain in the bank or be removed from it.
+
+\subsection{Lower noise is not the same as better}
+\label{sec:tradeoff}
+The first 3D result looked like a large improvement: pixel noise four to ten times lower than KK+PEC. A blur would do the same. Any spatial low-pass filter lowers per-pixel noise and raises the CNR, so these two metrics alone cannot separate a better reconstruction from a smoother one. The bright-spot half-radius (3.9\,px against 2.1\,px) showed that the 3D map was smoother. The fair test is to blur the baseline to the same resolution and compare again, and in that comparison the linear method still had the higher CNR. The 3D model does do things the blur cannot, namely removing the spurious band near ch 135 and producing amplitudes in physical units, but on the noise/resolution trade-off itself it was not yet better. I now think any claim of ``less noise'' from a spatial model has to come with a resolution measurement.
+
+\subsection{What the networks miss}
+Both networks lose the band near ch 170--190 that KK+PEC shows in the cells (Figure~\ref{fig:data}c). The most likely reason is the training prior: the generator places lines anywhere in the window, but the relative weight of broad bands at the edge, where the NRB envelope falls off, may be too low. I did not test this. The ladder also shows that the weakest band is underestimated by 43\,\%, which agrees with the slope below one on synthetic data. A model that is biased low for weak signals will compress concentration differences, exactly what quantitative imaging is supposed to avoid.
+
+\section{Limitations and next steps}
+\begin{itemize}
+\item \textbf{One cube, no ground truth.} All real-data results come from a single measured cube without an independent measurement of the Raman spectrum. The DMSO maps in the repository could serve as a reference sample with known chemistry.
+\item \textbf{Archive gaps.} The 3D checkpoint and the scoring outputs behind Table~\ref{tab:cube} were not archived; the numbers are project-reported. Re-running \code{infer3d.py} and \code{score\_real\_cube.py} with a stored checkpoint would turn them into reproducible results.
+\item \textbf{Ladder for 3D.} The known-truth ladder was run for the 1D model only. Running it for the 3D checkpoints is the most direct test of whether spatial context keeps amplitudes calibrated.
+\item \textbf{Matched-resolution protocol.} Scoring should report CNR as a function of effective resolution (for example via \code{psd\_fc}) for every method, not a single CNR value.
+\item \textbf{Unsupervised training.} Implemented, not evaluated. It is the natural route to train on real cubes, where labels do not exist.
+\end{itemize}
+
+\section{Conclusion}
+The project turned a published 1D network into a pipeline whose outputs have physical units: a forward model with explicit concentration and intensity scale, an exactly scale-equivariant wrapper around the unchanged backbone, a ratio-form KK constraint, measured noise with its spectral and spatial correlation, and a (2+1)D extension with tiled inference for full $400\times400\times200$ cubes. On synthetic data the 1D model recovered most of the available concentration information ($\varepsilon$-$R^2$ 0.557 against 0.616). On the measured cube the 3D model reduced pixel noise strongly but traded away resolution, and at matched resolution the linear KK+PEC baseline remained better.
+
+Two habits came out of this work. I now decide which physical quantity an algorithm has to preserve before I design the network around it, and I report a noise reduction only together with the resolution it cost.
+
+\begin{thebibliography}{9}\small
+\setlength{\itemsep}{1pt}
+\bibitem{rampinn} S. K. Vemuri, A. A. Chalain Valapil, T. Büchner and J. Denzler, ``RamPINN: Recovering Raman spectra from coherent anti-Stokes spectra using embedded physics,'' in \emph{Proc. AISTATS}, 2026. arXiv:2510.06020.
+\bibitem{liu2009kk} Y. Liu, Y. J. Lee and M. T. Cicerone, ``Broadband CARS spectral phase retrieval using a time-domain Kramers--Kronig transform,'' \emph{Opt. Lett.}, vol. 34, no. 9, pp. 1363--1365, 2009.
+\bibitem{camp2016} C. H. Camp Jr., Y. J. Lee and M. T. Cicerone, ``Quantitative, comparable coherent anti-Stokes Raman scattering (CARS) spectroscopy: correcting errors in phase retrieval,'' \emph{J. Raman Spectrosc.}, vol. 47, no. 4, pp. 408--415, 2016.
+\bibitem{cheng2004} J.-X. Cheng and X. S. Xie, ``Coherent anti-Stokes Raman scattering microscopy: instrumentation, theory, and applications,'' \emph{J. Phys. Chem. B}, vol. 108, no. 3, pp. 827--840, 2004.
+\bibitem{ioffe2015} S. Ioffe and C. Szegedy, ``Batch normalization: accelerating deep network training by reducing internal covariate shift,'' in \emph{Proc. ICML}, 2015.
+\bibitem{ronneberger2015} O. Ronneberger, P. Fischer and T. Brox, ``U-Net: convolutional networks for biomedical image segmentation,'' in \emph{Proc. MICCAI}, 2015.
+\bibitem{tran2018} D. Tran, H. Wang, L. Torresani, J. Ray, Y. LeCun and M. Paluri, ``A closer look at spatiotemporal convolutions for action recognition,'' in \emph{Proc. CVPR}, 2018.
+\bibitem{raissi2019} M. Raissi, P. Perdikaris and G. E. Karniadakis, ``Physics-informed neural networks,'' \emph{J. Comput. Phys.}, vol. 378, pp. 686--707, 2019.
+\end{thebibliography}
+
+\appendix
+\section{Role, sources and evidence status}
+\textbf{My role.} Visiting researcher in Prof. Ji-Xin Cheng's group at the Boston University Photonics Center, July--October 2026. The work in this report is the computational part: the physical data pipeline, the scale-equivariant model and ratio-form loss, the noise bank and noise field, the (2+1)D network, tiled inference, the scoring protocol, and the documented handoff with tests.
+
+\textbf{What is not mine.} The RamPINN architecture, its training code and the original KK loss are by Vemuri et al.~\cite{rampinn}; the official \code{networks.py} was kept unchanged and all modifications live in separate modules. The measured cell cube and the DMSO maps were acquired by the lab; I did not image the samples.
+
+\textbf{Evidence status of the numbers.}
+\begin{itemize}
+\item Re-run for this report (24 October 2026, CPU): test suites, parameter and BatchNorm counts, equivariance error, noise-bank statistics, and the KK+PEC band and masks in Figure~\ref{fig:data}.
+\item Checked during the evidence audit of 22 October 2026: noise-field split counts and the spatial autocorrelations of Table~\ref{tab:noise}.
+\item From archived notebook outputs (Colab, September 2026): all 1D training numbers in Figures~\ref{fig:1d}--\ref{fig:nbank} and the stage S0/S1 figures.
+\item Project-reported only (handoff README, 8 October 2026): every entry marked $^\dagger$ in Table~\ref{tab:cube}. When these appear in other documents, they should carry the qualifiers ``single measured cube, no experimental ground truth, first checkpoint'', together with the resolution trade-off.
+\end{itemize}
+
+\textbf{Phrasings to avoid} (they conflict with the code or the evidence): ``removed BatchNorm'' (BatchNorm is kept and wrapped), ``self-supervised results'' (the mode exists but was not evaluated), ``outperforms the linear baseline'', and ``eliminated spurious bands'' (one 1D artefact was removed; another real band is missed).
+
+\section{Code map}
+\begin{table}[!ht]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\toprule
+File & Purpose \\
+\midrule
+\code{data\_generation.py}, \code{generate\_lowsnr\_splits.py} & physical and legacy generators; dataset splits with manifest \\
+\code{real\_noise\_bank.py}, \code{estimate\_real\_stats.py} & noise bank from a real cube; generator settings from data \\
+\code{physical\_model.py} & \code{RamPINNPhysical}: softplus heads, units as buffers, $\sqrt{m}$ wrapper \\
+\code{pi\_losses.py} & official losses, padded Hilbert transform, \code{physical\_loss} \\
+\code{train.py}, \code{train.ipynb}, \code{test\_models.ipynb} & 1D training and evaluation \\
+\code{score\_real\_cube.py} & KK+PEC reference, masks and GT-free metrics \\
+\code{rampinn3d/physics3d.py}, \code{noise\_field3d.py} & synthetic patches; spatial noise field and split \\
+\code{rampinn3d/networks3d.py} & \code{RamPINN3D} and the (2+1)D block \\
+\code{rampinn3d/train3d.py}, \code{test3d.py}, \code{infer3d.py} & 3D training, ladder test, tiled inference \\
+\code{output/rampinn\_comparison\_20260917/} & official vs modified 1D pipeline: diffs, hashes, verification script \\
+\code{report/} & this report, its figures and the figure script \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\end{document}
