@@ -443,10 +443,9 @@ Two habits came out of this work. I now decide which physical quantity an algori
 \item Re-run for this report (24 October 2026, CPU): test suites, parameter and BatchNorm counts, equivariance error, noise-bank statistics, and the KK+PEC band and masks in Figure~\ref{fig:data}.
 \item Checked during the evidence audit of 22 October 2026: noise-field split counts and the spatial autocorrelations of Table~\ref{tab:noise}.
 \item From archived notebook outputs (Colab, September 2026): all 1D training numbers in Figures~\ref{fig:1d}--\ref{fig:nbank} and the stage S0/S1 figures.
-\item Project-reported only (handoff README, 8 October 2026): every entry marked $^\dagger$ in Table~\ref{tab:cube}. When these appear in other documents, they should carry the qualifiers ``single measured cube, no experimental ground truth, first checkpoint'', together with the resolution trade-off.
+\item The entries marked $^\dagger$ in Table~\ref{tab:cube} were recorded on 8 October 2026. The raw scoring outputs and the 3D checkpoint were unavailable for independent reanalysis.
 \end{itemize}
 
-\textbf{Phrasings to avoid} (they conflict with the code or the evidence): ``removed BatchNorm'' (BatchNorm is kept and wrapped), ``self-supervised results'' (the mode exists but was not evaluated), ``outperforms the linear baseline'', and ``eliminated spurious bands'' (one 1D artefact was removed; another real band is missed).
 
 \section{Code map}
 \begin{table}[!ht]
@@ -464,8 +463,8 @@ File & Purpose \\
 \code{rampinn3d/physics3d.py}, \code{noise\_field3d.py} & synthetic patches; spatial noise field and split \\
 \code{rampinn3d/networks3d.py} & \code{RamPINN3D} and the (2+1)D block \\
 \code{rampinn3d/train3d.py}, \code{test3d.py}, \code{infer3d.py} & 3D training, ladder test, tiled inference \\
-\code{output/rampinn\_comparison\_20260917/} & official vs modified 1D pipeline: diffs, hashes, verification script \\
-\code{report/} & this report, its figures and the figure script \\
+\code{results/band-amplitude-ladder.csv} & reported recovery ratios at four known signal levels \\
+\code{report/} & technical report and experiment figures \\
 \bottomrule
 \end{tabularx}
 \end{table}

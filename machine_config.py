@@ -1,8 +1,7 @@
 # -*- coding: utf-8 -*-
-"""Machine-specific settings (local GPU workstation, e.g. the BU RTX 4090 machine).
+"""Compute device, data paths and DataLoader worker settings.
 
-This is the only file that needs editing on a new machine; every script and notebook reads it.
-Each setting can also be given as an environment variable. An empty value means "use the default".
+Set environment variables to override the repository defaults. Empty values select the defaults.
 """
 from __future__ import annotations
 
@@ -15,18 +14,18 @@ REPO = Path(__file__).resolve().parent
 # Compute
 # ---------------------------------------------------------------------------
 # "" = automatic: "cuda" if a GPU is visible, else "cpu". Examples: "cuda", "cuda:0", "cuda:1", "cpu".
-DEVICE = os.environ.get("RAMPINN_DEVICE", "")  # TODO(BU): set e.g. "cuda:1" if the RTX 4090 is not the first GPU
+DEVICE = os.environ.get("RAMPINN_DEVICE", "")
 
 # DataLoader worker processes of the 3D training set ("" = default of rampinn3d/train3d.py, i.e. 2).
-NUM_WORKERS = os.environ.get("RAMPINN_NUM_WORKERS", "")  # TODO(BU): CPU core count of the workstation unknown
+NUM_WORKERS = os.environ.get("RAMPINN_NUM_WORKERS", "")
 
 # ---------------------------------------------------------------------------
 # Data locations ("" = the folders inside this repository)
 # ---------------------------------------------------------------------------
 # Folder that contains the data_synthetic_* datasets (repository default: "all synthetic data").
-SYNTHETIC_DATA_DIR = os.environ.get("RAMPINN_SYNTHETIC_DIR", "")  # TODO(BU): set if the datasets are stored elsewhere
+SYNTHETIC_DATA_DIR = os.environ.get("RAMPINN_SYNTHETIC_DIR", "")
 # Folder that contains user_real_data/, cell_examples/, noise_bank_cells.npz (repository default: "all real data").
-REAL_DATA_DIR = os.environ.get("RAMPINN_REAL_DIR", "")  # TODO(BU): set if the real data are stored elsewhere
+REAL_DATA_DIR = os.environ.get("RAMPINN_REAL_DIR", "")
 
 
 def synthetic_root() -> Path:
